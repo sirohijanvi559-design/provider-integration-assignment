@@ -3,10 +3,13 @@ import os
 import re
 import uuid
 import threading
+import time
+
 from datetime import datetime
 from decimal import Decimal
 
 import httpx
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
@@ -31,6 +34,10 @@ REG_PATTERN = re.compile(
 )
 
 VALIDATION_COST = Decimal("6.00")
+
+ATTEMPT_TIMEOUT = 3.5
+TOTAL_BUDGET = 11.0
+MAX_ATTEMPTS = 3
 
 
 # --------------------------------------------------
@@ -78,6 +85,7 @@ def format_date(value):
         return datetime.strptime(
             value, "%d/%m/%Y"
         ).strftime("%Y-%m-%d")
+
     except ValueError:
         return datetime.strptime(
             value, "%Y-%m-%d"
@@ -85,112 +93,198 @@ def format_date(value):
 
 
 # --------------------------------------------------
-# PROVIDER INTEGRATION
+# PROVIDER INTEGRATION WITH RETRY AND TIMEOUT
 # --------------------------------------------------
 
 def get_provider_result(number):
 
-    call_id = str(uuid.uuid4())
+    start_time = time.monotonic()
 
-    try:
-        response = http.post(
-            f"{PROVIDER_URL}/api/v3/entity/fetch",
-            json={"brn": number},
-            headers={
-                "X-Call-Id": call_id
-            }
+    for attempt in range(MAX_ATTEMPTS):
+
+        remaining = TOTAL_BUDGET - (
+            time.monotonic() - start_time
         )
 
-    except httpx.TimeoutException:
-        return "REGISTRY_TIMEOUT", None
+        if remaining <= 0:
+            return "REGISTRY_TIMEOUT", None
 
-    except httpx.RequestError:
-        return "REGISTRY_FAILURE", None
+        timeout = min(
+            ATTEMPT_TIMEOUT,
+            remaining
+        )
 
-    if response.status_code == 429:
-        return "REGISTRY_THROTTLED", None
+        # Fresh ID for every attempt.
+        # Provider documentation requires a new ID
+        # when retrying after a timeout.
 
-    if response.status_code >= 500:
-        return "REGISTRY_FAILURE", None
+        call_id = str(uuid.uuid4())
 
-    if response.status_code != 200:
-        return "REGISTRY_FAILURE", None
+        try:
 
-    try:
-        result = response.json()
+            response = http.post(
+                f"{PROVIDER_URL}/api/v3/entity/fetch",
 
-    except ValueError:
-        return "REGISTRY_FAILURE", None
+                json={
+                    "brn": number
+                },
 
-    if not isinstance(result, dict):
-        return "REGISTRY_FAILURE", None
+                headers={
+                    "X-Call-Id": call_id
+                },
 
-    if result.get("state") == "FAILED":
+                timeout=timeout
+            )
 
-        code = result.get("code")
+        except httpx.TimeoutException:
 
-        if code == "E117":
-            return "MALFORMED_REQUEST", None
+            if attempt == MAX_ATTEMPTS - 1:
+                return "REGISTRY_TIMEOUT", None
 
-        if code == "E388":
+            remaining = TOTAL_BUDGET - (
+                time.monotonic() - start_time
+            )
+
+            if remaining <= 0:
+                return "REGISTRY_TIMEOUT", None
+
+            time.sleep(
+                min(0.2 * (attempt + 1), remaining)
+            )
+
+            continue
+
+        except httpx.RequestError:
+
+            if attempt == MAX_ATTEMPTS - 1:
+                return "REGISTRY_FAILURE", None
+
+            remaining = TOTAL_BUDGET - (
+                time.monotonic() - start_time
+            )
+
+            if remaining <= 0:
+                return "REGISTRY_TIMEOUT", None
+
+            time.sleep(
+                min(0.2 * (attempt + 1), remaining)
+            )
+
+            continue
+
+        # Throttled requests are billable to us.
+        # Never retry them.
+
+        if response.status_code == 429:
             return "REGISTRY_THROTTLED", None
 
-        return "REGISTRY_FAILURE", None
+        # Retry server errors.
 
-    if result.get("state") != "DONE":
-        return "REGISTRY_FAILURE", None
+        if response.status_code >= 500:
 
-    entity = result.get("entity")
+            if attempt == MAX_ATTEMPTS - 1:
+                return "REGISTRY_FAILURE", None
 
-    if entity is None:
-        return "NO_MATCH", None
+            remaining = TOTAL_BUDGET - (
+                time.monotonic() - start_time
+            )
 
-    if not isinstance(entity, dict):
-        return "REGISTRY_FAILURE", None
+            if remaining <= 0:
+                return "REGISTRY_TIMEOUT", None
 
-    try:
-        entity_name = (
-            entity.get("EntityName")
-            or entity.get("entity_name")
-        )
+            time.sleep(
+                min(0.2 * (attempt + 1), remaining)
+            )
 
-        incorporated_on = (
-            entity.get("IncorpDate")
-            or entity.get("incorp_date")
-        )
+            continue
 
-        entity_status = (
-            entity.get("EntityStatus")
-            or entity.get("entity_status")
-        )
-
-        if not all([
-            entity_name,
-            incorporated_on,
-            entity_status
-        ]):
+        if response.status_code != 200:
             return "REGISTRY_FAILURE", None
 
-        data = {
-            "registration_number_masked":
-                mask_registration_number(number),
+        # Parse provider response.
 
-            "entity_name": entity_name,
+        try:
+            result = response.json()
 
-            "incorporated_on":
-                format_date(incorporated_on),
+        except ValueError:
+            return "REGISTRY_FAILURE", None
 
-            "entity_status": entity_status
-        }
+        if not isinstance(result, dict):
+            return "REGISTRY_FAILURE", None
 
-        return None, data
+        # Provider errors.
 
-    except (ValueError, TypeError):
-        return "REGISTRY_FAILURE", None
+        if result.get("state") == "FAILED":
+
+            code = result.get("code")
+
+            if code == "E117":
+                return "MALFORMED_REQUEST", None
+
+            if code == "E388":
+                return "REGISTRY_THROTTLED", None
+
+            return "REGISTRY_FAILURE", None
+
+        if result.get("state") != "DONE":
+            return "REGISTRY_FAILURE", None
+
+        entity = result.get("entity")
+
+        if entity is None:
+            return "NO_MATCH", None
+
+        if not isinstance(entity, dict):
+            return "REGISTRY_FAILURE", None
+
+        try:
+
+            entity_name = (
+                entity.get("EntityName")
+                or entity.get("entity_name")
+            )
+
+            incorporated_on = (
+                entity.get("IncorpDate")
+                or entity.get("incorp_date")
+            )
+
+            entity_status = (
+                entity.get("EntityStatus")
+                or entity.get("entity_status")
+            )
+
+            if not all([
+                entity_name,
+                incorporated_on,
+                entity_status
+            ]):
+                return "REGISTRY_FAILURE", None
+
+            data = {
+
+                "registration_number_masked":
+                    mask_registration_number(number),
+
+                "entity_name": entity_name,
+
+                "incorporated_on":
+                    format_date(incorporated_on),
+
+                "entity_status": entity_status
+
+            }
+
+            return None, data
+
+        except (ValueError, TypeError):
+            return "REGISTRY_FAILURE", None
+
+    return "REGISTRY_FAILURE", None
 
 
 # --------------------------------------------------
-# VALIDATE REQUEST
+# VALIDATE REQUEST BODY
 # --------------------------------------------------
 
 def validate_request_body(body):
@@ -204,6 +298,7 @@ def validate_request_body(body):
         return None
 
     if "purpose" in body:
+
         if not isinstance(body["purpose"], str):
             return None
 
@@ -225,34 +320,40 @@ def validate_request_body(body):
 async def validate(request: Request):
 
     org_id = request.headers.get("X-Org-Id")
-    submission_id = request.headers.get("X-Submission-Id")
 
-    # Check organization header
+    submission_id = request.headers.get(
+        "X-Submission-Id"
+    )
+
+    # Check organization header.
 
     if not org_id:
+
         return envelope(
             "MALFORMED_REQUEST",
             "X-Org-Id header is required.",
             billed=False
         )
 
-    # Read request body
+    # Read request body.
 
     try:
         body = await request.json()
 
     except Exception:
+
         return envelope(
             "MALFORMED_REQUEST",
             "Invalid JSON request body.",
             billed=False
         )
 
-    # Validate body before submission lookup
+    # Validate before submission lookup.
 
     normalized = validate_request_body(body)
 
     if normalized is None:
+
         return envelope(
             "MALFORMED_REQUEST",
             "Invalid registration number or request body.",
@@ -264,9 +365,12 @@ async def validate(request: Request):
     submission_key = None
 
     if submission_id:
-        submission_key = (org_id, submission_id)
+        submission_key = (
+            org_id,
+            submission_id
+        )
 
-    # Handle submission replay and conflicts
+    # Handle submission replay and conflicts.
 
     if submission_key:
 
@@ -277,6 +381,7 @@ async def validate(request: Request):
         with request_lock:
 
             with lock:
+
                 previous = submissions.get(
                     submission_key
                 )
@@ -284,6 +389,7 @@ async def validate(request: Request):
             if previous is not None:
 
                 if previous["body"] != normalized:
+
                     return envelope(
                         "SUBMISSION_CONFLICT",
                         "Submission ID already used with a different body.",
@@ -330,7 +436,9 @@ def process_validation(
     error_code, data = get_provider_result(number)
 
     messages = {
-        None: "Company validation successful.",
+
+        None:
+            "Company validation successful.",
 
         "NO_MATCH":
             "No company found for this registration number.",
@@ -346,6 +454,7 @@ def process_validation(
 
         "REGISTRY_TIMEOUT":
             "Registry request timed out."
+
     }
 
     message = messages.get(
@@ -353,7 +462,7 @@ def process_validation(
         "Registry error."
     )
 
-    # Only successful lookups are billed
+    # Bill only successful validation outcomes.
 
     if error_code in (None, "NO_MATCH"):
 
@@ -370,20 +479,29 @@ def process_validation(
             org_ledger["total"] += VALIDATION_COST
 
             org_ledger["charges"].append({
+
                 "submission_id": submission_id,
+
                 "error_code": error_code,
+
                 "amount": "6.00"
+
             })
 
-            # Cache successful submissions only
+            # Cache successful submissions only.
 
             if submission_key:
 
                 submissions[submission_key] = {
+
                     "body": normalized,
+
                     "error_code": error_code,
+
                     "message": message,
+
                     "data": data
+
                 }
 
         return envelope(
@@ -393,7 +511,7 @@ def process_validation(
             billed=True
         )
 
-    # Errors are never cached
+    # Errors are never cached.
 
     return envelope(
         error_code,
@@ -412,6 +530,7 @@ async def billing(request: Request):
     org_id = request.headers.get("X-Org-Id")
 
     if not org_id:
+
         return envelope(
             "MALFORMED_REQUEST",
             "X-Org-Id header is required.",
@@ -435,10 +554,12 @@ async def billing(request: Request):
             "currency": "INR",
 
             "total": format(
-                org_ledger["total"], ".2f"
+                org_ledger["total"],
+                ".2f"
             ),
 
             "charges": list(
                 org_ledger["charges"]
             )
+
         })
