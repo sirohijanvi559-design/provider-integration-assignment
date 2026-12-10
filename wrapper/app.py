@@ -39,6 +39,10 @@ ATTEMPT_TIMEOUT = 3.5
 TOTAL_BUDGET = 11.0
 MAX_ATTEMPTS = 3
 
+# Circuit breaker configuration
+BREAKER_THRESHOLD = 3
+BREAKER_COOLDOWN = 10.0
+
 
 # --------------------------------------------------
 # THREAD-SAFE STORAGE
@@ -50,6 +54,10 @@ submissions = {}
 ledger = {}
 submission_locks = {}
 
+breaker_lock = threading.Lock()
+breaker_failures = 0
+breaker_open_until = 0.0
+
 
 def get_submission_lock(key):
     with lock:
@@ -57,6 +65,46 @@ def get_submission_lock(key):
             submission_locks[key] = threading.Lock()
 
         return submission_locks[key]
+
+
+# --------------------------------------------------
+# CIRCUIT BREAKER
+# --------------------------------------------------
+
+def circuit_is_open():
+    global breaker_open_until
+
+    with breaker_lock:
+        if breaker_open_until == 0:
+            return False
+
+        if time.monotonic() >= breaker_open_until:
+            breaker_open_until = 0.0
+            return False
+
+        return True
+
+
+def record_provider_failure():
+    global breaker_failures
+    global breaker_open_until
+
+    with breaker_lock:
+        breaker_failures += 1
+
+        if breaker_failures >= BREAKER_THRESHOLD:
+            breaker_open_until = (
+                time.monotonic() + BREAKER_COOLDOWN
+            )
+
+
+def record_provider_success():
+    global breaker_failures
+    global breaker_open_until
+
+    with breaker_lock:
+        breaker_failures = 0
+        breaker_open_until = 0.0
 
 
 # --------------------------------------------------
@@ -93,10 +141,14 @@ def format_date(value):
 
 
 # --------------------------------------------------
-# PROVIDER INTEGRATION WITH RETRY AND TIMEOUT
+# PROVIDER INTEGRATION
+# TIMEOUT + RETRY + CIRCUIT BREAKER
 # --------------------------------------------------
 
 def get_provider_result(number):
+
+    if circuit_is_open():
+        return "REGISTRY_DOWN", None
 
     start_time = time.monotonic()
 
@@ -113,10 +165,6 @@ def get_provider_result(number):
             ATTEMPT_TIMEOUT,
             remaining
         )
-
-        # Fresh ID for every attempt.
-        # Provider documentation requires a new ID
-        # when retrying after a timeout.
 
         call_id = str(uuid.uuid4())
 
@@ -137,71 +185,48 @@ def get_provider_result(number):
             )
 
         except httpx.TimeoutException:
+            # The provider may already have billed.
+            # Never retry an ambiguous timeout.
 
-            if attempt == MAX_ATTEMPTS - 1:
-                return "REGISTRY_TIMEOUT", None
-
-            remaining = TOTAL_BUDGET - (
-                time.monotonic() - start_time
-            )
-
-            if remaining <= 0:
-                return "REGISTRY_TIMEOUT", None
-
-            time.sleep(
-                min(0.2 * (attempt + 1), remaining)
-            )
-
-            continue
+            return "REGISTRY_TIMEOUT", None
 
         except httpx.RequestError:
+            # The request delivery is uncertain.
+            # Avoid a potentially duplicate billable lookup.
 
-            if attempt == MAX_ATTEMPTS - 1:
-                return "REGISTRY_FAILURE", None
+            return "REGISTRY_FAILURE", None
 
-            remaining = TOTAL_BUDGET - (
-                time.monotonic() - start_time
-            )
-
-            if remaining <= 0:
-                return "REGISTRY_TIMEOUT", None
-
-            time.sleep(
-                min(0.2 * (attempt + 1), remaining)
-            )
-
-            continue
-
-        # Throttled requests are billable to us.
+        # Throttled requests are billable.
         # Never retry them.
 
         if response.status_code == 429:
             return "REGISTRY_THROTTLED", None
 
-        # Retry server errors.
+        # Retry provider 5xx errors.
+        # In the supplied mock, outage/flaky responses
+        # happen before a billable lookup is recorded.
 
         if response.status_code >= 500:
 
             if attempt == MAX_ATTEMPTS - 1:
+                record_provider_failure()
                 return "REGISTRY_FAILURE", None
+
+            delay = 0.2 * (attempt + 1)
 
             remaining = TOTAL_BUDGET - (
                 time.monotonic() - start_time
             )
 
-            if remaining <= 0:
+            if remaining <= delay:
+                record_provider_failure()
                 return "REGISTRY_TIMEOUT", None
 
-            time.sleep(
-                min(0.2 * (attempt + 1), remaining)
-            )
-
+            time.sleep(delay)
             continue
 
         if response.status_code != 200:
             return "REGISTRY_FAILURE", None
-
-        # Parse provider response.
 
         try:
             result = response.json()
@@ -212,22 +237,24 @@ def get_provider_result(number):
         if not isinstance(result, dict):
             return "REGISTRY_FAILURE", None
 
-        # Provider errors.
-
         if result.get("state") == "FAILED":
 
             code = result.get("code")
 
             if code == "E117":
+                record_provider_success()
                 return "MALFORMED_REQUEST", None
 
             if code == "E388":
                 return "REGISTRY_THROTTLED", None
 
+            record_provider_success()
             return "REGISTRY_FAILURE", None
 
         if result.get("state") != "DONE":
             return "REGISTRY_FAILURE", None
+
+        record_provider_success()
 
         entity = result.get("entity")
 
@@ -325,8 +352,6 @@ async def validate(request: Request):
         "X-Submission-Id"
     )
 
-    # Check organization header.
-
     if not org_id:
 
         return envelope(
@@ -334,8 +359,6 @@ async def validate(request: Request):
             "X-Org-Id header is required.",
             billed=False
         )
-
-    # Read request body.
 
     try:
         body = await request.json()
@@ -347,8 +370,6 @@ async def validate(request: Request):
             "Invalid JSON request body.",
             billed=False
         )
-
-    # Validate before submission lookup.
 
     normalized = validate_request_body(body)
 
@@ -369,8 +390,6 @@ async def validate(request: Request):
             org_id,
             submission_id
         )
-
-    # Handle submission replay and conflicts.
 
     if submission_key:
 
@@ -453,7 +472,10 @@ def process_validation(
             "Registry service failed.",
 
         "REGISTRY_TIMEOUT":
-            "Registry request timed out."
+            "Registry request timed out.",
+
+        "REGISTRY_DOWN":
+            "Registry service is temporarily unavailable."
 
     }
 
@@ -461,8 +483,6 @@ def process_validation(
         error_code,
         "Registry error."
     )
-
-    # Bill only successful validation outcomes.
 
     if error_code in (None, "NO_MATCH"):
 
@@ -488,8 +508,6 @@ def process_validation(
 
             })
 
-            # Cache successful submissions only.
-
             if submission_key:
 
                 submissions[submission_key] = {
@@ -510,8 +528,6 @@ def process_validation(
             data,
             billed=True
         )
-
-    # Errors are never cached.
 
     return envelope(
         error_code,
